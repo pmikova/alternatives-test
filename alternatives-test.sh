@@ -44,6 +44,36 @@ if [[ -z "${TEST_RPM_DIR}" ]]; then
 TEST_RPM_DIR=${WORKSPACE}/rpms
 fi
 
+# The name of the tested package family can not be derived from the jdk version alone,
+# eg. jdk 27 is shipped as java-latest-openjdk on el10, not as java-27-openjdk.
+# Read it from the rpms under test instead of guessing it.
+TESTED_PKG=$( rpm -qp --queryformat '%{NAME}\n' ${TEST_RPM_DIR}/*.rpm 2>/dev/null | grep -- '-headless$' | head -n 1 )
+TESTED_PKG=${TESTED_PKG%-headless}
+if [[ -z "${TESTED_PKG}" ]]; then
+  echo "Unable to determine the name of the tested package from ${TEST_RPM_DIR}. This is fatal."
+  exit 112
+fi
+echo "The tested package family is ${TESTED_PKG}"
+
+#-------------- JDKs other then the tested one, which are available on this OS.
+# They are used for the parallel installation and update testing.
+# el10 ships neither 8, 11 nor 17.
+# TODO LATER add implementation for latest - java-$LATEST_VER-openjdk
+if [[ ${SYSTEM_OS} == "el" ]]; then
+ if [ ${SYSTEM_OS_VER} -ge 10 ]; then
+    JDK_LIST="java-21-openjdk"
+ else
+    JDK_LIST="java-17-openjdk java-1.8.0-openjdk java-11-openjdk"
+ fi
+else
+ JDK_LIST="java-17-openjdk java-1.8.0-openjdk java-11-openjdk java-21-openjdk"
+fi
+OTHER_JDK_PKGS=""
+for jdk in ${JDK_LIST} ; do
+  OTHER_JDK_PKGS="${OTHER_JDK_PKGS} ${jdk}-devel* ${jdk}-headless* ${jdk}-javadoc*"
+done
+SKIP_REASON="No rpms of ${JDK_LIST} were obtained on ${SYSTEM_OS}${SYSTEM_OS_VER}, unable to test the parallel installation."
+
 PASSED_TESTS=0
 FAILED_TESTS=0
 SKIPPED_TESTS=0
@@ -59,7 +89,8 @@ rm -rf $LOG_PATH
 mkdir $LOG_PATH
 declare -A RESULTS_LOG
 RPM_DOWNLOAD_DIR="${WORKSPACE}/rpms_all_jdks/"
-mkdir $RPM_DOWNLOAD_DIR
+rm -rf $RPM_DOWNLOAD_DIR
+mkdir -p $RPM_DOWNLOAD_DIR
 SUITE="alternatives-test"
 
 pushd $WORKSPACE
@@ -67,8 +98,13 @@ git clone https://github.com/rh-openjdk/run-folder-as-tests.git
 source $WORKSPACE"/run-folder-as-tests/jtreg-shell-xml.sh"
 # ---- prepare previous released rpms into a folder for update testing purposes
 bash ${PREP_SCRIPT}
-sudo dnf downgrade --downloadonly --downloaddir="${RPM_DOWNLOAD_DIR}" -y  java-11-openjdk-devel* java-11-openjdk-headless* java-11-openjdk-javadoc* java-17-openjdk-devel* java-17-openjdk-headless* java-17-openjdk-javadoc* java-1.8.0-openjdk-devel* java-1.8.0-openjdk-headless* java-1.8.0-openjdk-javadoc*
-if [ $? -ne 0 ] ; then 
+# the other jdks have to be installed first, dnf is able to downgrade installed packages only
+sudo dnf install -y ${OTHER_JDK_PKGS}
+sudo dnf downgrade --downloadonly --downloaddir="${RPM_DOWNLOAD_DIR}" -y ${OTHER_JDK_PKGS}
+# the exit code of the downgrade is not enough, it is non zero also when only some of the
+# packages are missing. What matters is whether anything was actually downloaded.
+if [ -z "$( ls -A ${RPM_DOWNLOAD_DIR} )" ] ; then
+  echo "${SKIP_REASON}"
   SKIP_UPDATE=true
 fi
 bash ${PURGE_SCRIPT}
@@ -83,6 +119,15 @@ else
   echo "Status of $1 alternatives is manual."
   return 1
 fi
+}
+
+#-------------- Record a test which could not be run at all. The !skipped! prefix makes
+#-------------- printXmlTest report it as skipped instead of failed.
+function skipTest() {
+local logname="$1"
+local reason="$2"
+echo "!skipped! ${reason}" > $LOG_PATH"/"$logname
+RESULTS_LOG[$logname]=2
 }
 
 #-------------- Install all rpms in rpm folder and check, that status is automatic after install
@@ -144,7 +189,7 @@ for masterM in $MASTERS_ALL
 sudo bash ${PURGE_SCRIPT}
 
 #-------------- Install current released version of the tested packages and upgrade
-sudo dnf install -y java-${VER}-openjdk-devel* java-${VER}-openjdk-headless* java-${VER}-openjdk-javadoc*
+sudo dnf install -y ${TESTED_PKG}-devel* ${TESTED_PKG}-headless* ${TESTED_PKG}-javadoc*
 sudo dnf update -y ${TEST_RPM_DIR}/*
 
 #-------------- Test that for tested jdk, release is selected by default on all masters after upgrade
@@ -188,6 +233,12 @@ sudo bash ${PURGE_SCRIPT}
 
 #install all java (8,11,17,latest)
 #TODO add java-latest-openjdk (currently does not work because our vms dont use epel)
+if [ "x${SKIP_UPDATE}" == "xtrue" ] ; then
+ for auto_master in java javac
+  do
+   skipTest $auto_master"_follows_system_jdk_priority.log" "${SKIP_REASON}"
+  done
+else
 sudo dnf install -y ${RPM_DOWNLOAD_DIR}/*
 
 #-------------- Check if the status is automatic in the newly installed rpms
@@ -219,7 +270,7 @@ if isAutomatic ; then
     echo "Unknown OS, this is fatal"
     exit 111
   fi
-  for auto_master in "java javac"
+  for auto_master in java javac
    do
     LOGNAME=$auto_master"_follows_system_jdk_priority.log"
     LOG_FILE=$LOG_PATH"/"$LOGNAME
@@ -234,27 +285,25 @@ if isAutomatic ; then
        RESULTS_LOG[$LOGNAME]=1
     fi
    done  
-else 
-  echo "The status is not automatic. Unable to verify masters." 
+else
+  echo "The status is not automatic. Unable to verify masters."
 fi
+fi # end of the SKIP_UPDATE guard
 
 #-------------- Cleanup the environment and purge all JDK to prepare for next tests
 sudo bash ${PURGE_SCRIPT}
 
 #-------------- Iterate over all available JDKs and test various setups----------------
-# TODO LATER add implementation for latest - java-$LATEST_VER-openjdk
-if [[ ${SYSTEM_OS} == "el" ]]; then
- if [ ${SYSTEM_OS_VER} -ge 10 ]; then
-    JDK_LIST="java-21-openjdk"
- else
-    JDK_LIST="java-17-openjdk java-1.8.0-openjdk java-11-openjdk"
- fi
-else
- JDK_LIST="java-17-openjdk java-1.8.0-openjdk java-11-openjdk java-21-openjdk"
-fi
-
 for selected_java in $JDK_LIST
  do
+  if [ "x${SKIP_UPDATE}" == "xtrue" ] ; then
+   for java_master in java javac
+    do
+     skipTest $java_master"_persisted_manual_after_update.log" "${SKIP_REASON}"
+     skipTest ${java_master}"_persisted_for_${selected_java}_selected_after_update.log" "${SKIP_REASON}"
+    done
+   continue
+  fi
   sudo dnf install -y ${RPM_DOWNLOAD_DIR}*
   #TODO LATER figure out how to properly resolve latest path
   # get latest version from rpm 
@@ -315,6 +364,10 @@ for logname in "${!RESULTS_LOG[@]}";
   if [ $LOCAL_RESULT -eq 0 ] ; then
     PASSED_TESTS=$(($PASSED_TESTS + 1))
     printXmlTest "$SUITE.test" $logname "0.01" >> $tmpXmlBodyFile
+  elif [ $LOCAL_RESULT -eq 2 ] ; then
+    # the log of a skipped test starts with !skipped!, printXmlTest turns such a test into a skipped one
+    SKIPPED_TESTS=$(($SKIPPED_TESTS + 1))
+    printXmlTest "$SUITE.test" $logname "0.01" "$LOG_DEST" "$LOG_DEST" >> $tmpXmlBodyFile
   else
     FAILED_TESTS=$(($FAILED_TESTS + 1))
     printXmlTest "$SUITE.test" $logname "0.01" "$LOG_DEST" "$LOG_DEST" >> $tmpXmlBodyFile
